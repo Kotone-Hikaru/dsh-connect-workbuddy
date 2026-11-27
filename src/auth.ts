@@ -824,6 +824,44 @@ function optionalCredentialField(value: unknown, key: Buffer | undefined): strin
 }
 
 /**
+ * The `enterprise_id` claim inside a WorkBuddy access token, when it carries one.
+ *
+ * WHY THIS EXISTS. An enterprise member's on-disk documents do NOT reliably
+ * publish `account.enterpriseId`:
+ *
+ *   - the vault entry this plugin itself writes can only copy a field the
+ *     reader produced, so a credential read as personal stays personal forever;
+ *   - the desktop app's `workbuddy-desktop.info` records the fact in
+ *     `account.isCurrentOneIdEnterprise` / `account.sso.domain`, not in an id.
+ *
+ * The id is in the token instead: an SSO-issued token has
+ * `enterprise_id: "<tenant>"` and `iss: .../realms/sso-<tenant>`. Losing it is
+ * not cosmetic — `catalogIdentityHeaders` sends `X-Enterprise-Id` /
+ * `X-Tenant-Id` only when the credential carries an id, and without them the
+ * gateway answers with the PERSONAL roster, so every enterprise-only row
+ * (GPT / Gemini / Claude) disappears from the model list.
+ *
+ * Tolerant on purpose: a token that is not a JWT, has no payload, or has a
+ * payload that is not JSON simply has no claim. This runs on every credential
+ * read, so it must never throw.
+ */
+export function enterpriseIdOfToken(accessToken: string): string | undefined {
+  const parts = accessToken.split('.')
+  if (parts.length < 2) return undefined
+  const payload = parts[1]
+  if (payload === undefined || payload === '') return undefined
+  let claim: unknown
+  try {
+    claim = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+  } catch {
+    return undefined
+  }
+  if (typeof claim !== 'object' || claim === null || Array.isArray(claim)) return undefined
+  const value = (claim as Record<string, unknown>)['enterprise_id']
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
  * Parse a WorkBuddy auth document in either on-disk shape: the plugin OAuth
  * nested form `{"auth":{...},"account":{...}}` and the flat panel form.
  * Returns undefined when the document carries no access token.
@@ -872,6 +910,10 @@ export function parseWorkBuddyAuth(
   const refreshExpiresAtMs = typeof auth['refreshExpiresAt'] === 'number' ? expiryToMs(auth['refreshExpiresAt']) : undefined
   const lastRefreshAtMs = typeof auth['lastRefreshTime'] === 'number' ? expiryToMs(auth['lastRefreshTime']) : undefined
   const enterpriseId = optionalCredentialField(identity['enterpriseId'], atRestKey)
+    // 文档没写企业 id 时，回到 token 里的 `enterprise_id` claims 兜底——企业成员的
+    // 桌面端文件只记 `isCurrentOneIdEnterprise`，不记 id，而少了 id
+    // `catalogIdentityHeaders` 就不发企业身份头，网关会答成个人名册。
+    ?? enterpriseIdOfToken(accessToken)
   const nickname = optionalCredentialField(identity['nickname'], atRestKey)
   const displayName = optionalCredentialField(identity['displayName'], atRestKey)
   const enterpriseUserName = optionalCredentialField(identity['enterpriseUserName'], atRestKey)

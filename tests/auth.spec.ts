@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   authFileName,
   defaultDesktopAuthDirs,
+  enterpriseIdOfToken,
   expiryToMs,
   isEncryptedCredentialError,
   parseWorkBuddyAuth,
@@ -35,6 +36,13 @@ async function writeAuth(name: string, body: Record<string, unknown>): Promise<s
   const path = join(dir, name)
   await writeFile(path, JSON.stringify(body), 'utf8')
   return path
+}
+
+/** A JWT-shaped string: signature is irrelevant, only the payload is read. */
+function fakeJwt(claims: Record<string, unknown>): string {
+  const encode = (value: Record<string, unknown>): string =>
+    Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')
+  return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode(claims)}.signature`
 }
 
 function accountDoc(overrides: Record<string, unknown>): Record<string, unknown> {
@@ -84,6 +92,43 @@ describe('parseWorkBuddyAuth', () => {
   it('rejects documents without an access token', () => {
     expect(parseWorkBuddyAuth(JSON.stringify({ auth: {} }), '/tmp/x')).toBeUndefined()
     expect(parseWorkBuddyAuth('not json', '/tmp/x')).toBeUndefined()
+  })
+
+  /**
+   * The enterprise id is not always on disk: the desktop document records
+   * `isCurrentOneIdEnterprise` and an SSO domain, never the id, and the vault
+   * entry can only carry what a previous read produced. The token's
+   * `enterprise_id` claim is the durable copy, and losing it costs the whole
+   * enterprise roster (see `catalogIdentityHeaders`), so it is read here.
+   */
+  it('recovers the enterprise id from the token claim when the document omits it', () => {
+    const token = fakeJwt({ enterprise_id: 'tenant-a', sub: 'uid-1' })
+    const doc = accountDoc({ account: { uid: 'uid-1', nickname: 'Alpha' } })
+    const credential = parseWorkBuddyAuth(
+      JSON.stringify({ ...doc, auth: { ...doc['auth'] as object, accessToken: token } }),
+      '/tmp/a.info',
+    )
+    expect(credential?.enterpriseId).toBe('tenant-a')
+  })
+
+  it('lets an explicit document field win over the token claim', () => {
+    const token = fakeJwt({ enterprise_id: 'tenant-from-token' })
+    const doc = accountDoc({ account: { uid: 'uid-1', enterpriseId: 'tenant-from-doc' } })
+    const credential = parseWorkBuddyAuth(
+      JSON.stringify({ ...doc, auth: { ...doc['auth'] as object, accessToken: token } }),
+      '/tmp/a.info',
+    )
+    expect(credential?.enterpriseId).toBe('tenant-from-doc')
+  })
+
+  it('reads no enterprise id from a personal token or an unparseable one', () => {
+    const personal = fakeJwt({ sub: 'uid-1' })
+    expect(enterpriseIdOfToken(personal)).toBeUndefined()
+    expect(enterpriseIdOfToken('token-alpha')).toBeUndefined()
+    expect(enterpriseIdOfToken('')).toBeUndefined()
+    // A payload that is valid base64url but NOT JSON must not throw: this runs
+    // on every credential read.
+    expect(enterpriseIdOfToken('a.eyJub3QganNvbg.b')).toBeUndefined()
   })
 
   it('reads auth.lastRefreshTime as the freshness signal', () => {
