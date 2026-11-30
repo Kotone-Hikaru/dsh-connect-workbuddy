@@ -188,6 +188,23 @@ export type UpstreamErrorKind =
    * can carry the credential provenance (#316) instead of guessing a cause.
    */
   | 'gateway_auth'
+  /**
+   * The model exists, but not for THIS account's class.
+   *
+   * WHY IT IS NOT `client`. The two bodies that carry it — `11158 model [X] is
+   * not allowed for user type [personal_free_user]` and `11102 model [X]
+   * service info not found` — say something about the ACCOUNT, not about the
+   * request. Filed as `client` they were non-failover-worthy and told the user
+   * "your request was refused", which sent reporters to re-check parameters that
+   * were byte-identical to the ones succeeding on another account in the same
+   * pool.
+   *
+   * WHY IT IS FAILOVER-WORTHY, unlike `channel_reject`. The channel gate matches
+   * the PROMPT, which travels with the request to every account alike. This gate
+   * matches the account's class, so a pool holding an enterprise member can
+   * answer the same request — walking the pool is exactly the right move.
+   */
+  | 'enterprise_only'
   | 'server'
   | 'client'
 
@@ -263,6 +280,24 @@ export interface WorkBuddyUpstreamModel {
    * catalog entry at refresh time and disappears with the process.
    */
   busyLevel?: WorkBuddyBusyLevel
+  /**
+   * This row exists in the REGION'S offer, but the SELECTED account is not the
+   * class that serves it.
+   *
+   * WHERE IT COMES FROM, and why not from the upstream. The directory document
+   * does tag these rows (`tags: ["badge:企业版:#3B82F6"]`), but that tag names
+   * the row's CATEGORY, not the difference between the reader and the row: an
+   * enterprise credential's own document carries the same tag on the same rows,
+   * so deriving the flag from it would warn users who are already on the right
+   * class. The only honest source is the merge itself — a row another local
+   * credential published and the selected one did not — which is what
+   * `mergeEnterpriseRoster` stamps (`src/roster-union.ts`).
+   *
+   * Never persisted as an observation: it is a fact about the CURRENT selection,
+   * so `catalog-sync.ts` treats it as live-owned and clears it when a later read
+   * from the same account does carry the row.
+   */
+  enterpriseOnly?: boolean
 }
 
 /** One billing package as the upstream returns it, dates already parsed. */
@@ -956,6 +991,42 @@ function isContentPolicyBody(body: string): boolean {
   return statesBusinessCode(body, CONTENT_POLICY_CODE)
 }
 
+/** `11158` — the model is not allowed for this account's USER TYPE. */
+const ENTERPRISE_ONLY_TYPE_CODE = 11158
+/** `11102` — `service info not found`, which is the same fact spelled differently. */
+const ENTERPRISE_ONLY_SERVICE_CODE = 11102
+
+/**
+ * Whether a failure body says "this model needs a different ACCOUNT CLASS".
+ *
+ * TWO SPELLINGS, ONE FACT. Measured on the CN gateway against a personal
+ * credential and the enterprise credential of the same machine:
+ *
+ *   - `{"code":11158,"msg":"model [gpt-6-sol] is not allowed for user type
+ *     [personal_free_user]"}` — the explicit type refusal.
+ *   - `{"code":11102,"msg":"model [gemini-3.5-flash] service info not found"}` —
+ *     the SAME model answered fine on the enterprise credential seconds later,
+ *     so "service info not found" describes what THIS class was provisioned,
+ *     not whether the model exists.
+ *
+ * THE CLASS NAME ALONE ALSO COUNTS. Some envelopes carry `personal_free_user`
+ * without a readable `code` (the code sits in a nested field this file's parser
+ * does not know, or only in `msg`), and that string is not something a parameter
+ * error can produce — so it is accepted on its own, like the refresh-hop half of
+ * the `12153` family above.
+ *
+ * ORDERING NO LONGER MATTERS. This runs after the content-policy and
+ * account-restriction tests, which are `11140`-anchored, so there is no family
+ * to split on `msg`; and it runs before the channel gate so a body carrying both
+ * readings keeps the account-shaped answer, which is the one that changes what
+ * the pool does.
+ */
+function isEnterpriseOnlyBody(body: string): boolean {
+  if (statesBusinessCode(body, ENTERPRISE_ONLY_TYPE_CODE)) return true
+  if (statesBusinessCode(body, ENTERPRISE_ONLY_SERVICE_CODE)) return true
+  return body.toLowerCase().includes('personal_free_user')
+}
+
 /**
  * Whether a failure body is the account-restriction member of the `11140`
  * family (issue #127).
@@ -1619,6 +1690,11 @@ export function classifyUpstreamError(status: number, body: string): UpstreamErr
   // quotes the phrase cannot reach this line at all.
   if (isAccountRestrictedBody(body)) return 'account_restricted'
   if (isContentPolicyBody(body)) return 'policy_reject'
+  // The ACCOUNT-CLASS gate. Placed after the `11140` family (which it is not a
+  // member of) and before the channel gate, because when a body can be read both
+  // ways the account-shaped answer is the actionable one: it tells the pool to
+  // try another member instead of telling the user to rephrase the prompt.
+  if (isEnterpriseOnlyBody(body)) return 'enterprise_only'
   // AFTER the policy markers so a body that really is a content refusal keeps
   // that (more specific) reply, and BEFORE the plain 400 fallback so the channel
   // gate stops being filed as `client` — the misclassification that sent issues

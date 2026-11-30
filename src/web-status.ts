@@ -1101,6 +1101,11 @@ function toWebModel(
     // the card picks the one that holds at the moment it draws, because a
     // badge is a function of the clock (see `src/promo.ts`).
     ...model.promos === undefined ? {} : { promos: model.promos },
+    // A row the SELECTED account's class cannot serve, contributed by the roster
+    // union. Carried so both surfaces can say so before the request fails with
+    // 11158 — silence here would let the picker offer a model that is guaranteed
+    // to error (see `src/roster-union.ts`).
+    ...model.enterpriseOnly === true ? { enterpriseOnly: true } : {},
   }
 }
 

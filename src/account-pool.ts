@@ -206,6 +206,17 @@ export type WorkBuddyPoolExclusion =
    * re-authenticates or appeals successfully.
    */
   | 'account-restricted'
+  /**
+   * This account's CLASS cannot serve the model the last request named.
+   *
+   * Not a verdict on the credential: it is healthy, its token is fine, and the
+   * request was fine — the model was simply never provisioned for this user type
+   * (`11158` / `11102`). Kept apart from `unusable` so the card can say "not an
+   * enterprise account" instead of implying the account is broken, and benched on
+   * the SHORT clock (see `exclusionOf`) so a working account is not idled because
+   * one request was aimed at a model it never claimed to serve.
+   */
+  | 'enterprise-only'
   | 'not-found'
   | 'unavailable'
   | 'failed'
@@ -362,6 +373,18 @@ export function exclusionOf(
       // account that has nothing wrong with it — and hide the real remedy
       // (change the prompt, not the account).
       return undefined
+    case 'enterprise-only':
+      // NOT the `channel-rejected` treatment above, though both are 400s that no
+      // credential fix can repair. The difference is whose fact it is: the
+      // channel gate matches the PROMPT, which every account sends alike, so no
+      // member is a better candidate. This gate matches the account's CLASS, so a
+      // pool holding an enterprise member CAN answer the same request — stepping
+      // aside is what lets failover reach it.
+      //
+      // The clock is the SHORT one: the account is healthy and its token is fine,
+      // so the half-hour unknown-failure fallback would idle a working credential
+      // over a request aimed at a model it never claimed to serve.
+      return retryDue(probe, nowMs, MODEL_BUSY_COOLDOWN_MS) ? undefined : 'enterprise-only'
     default:
       // An outcome this build does not know is treated as unusable rather than
       // as a candidate: billing through a state we cannot interpret is worse

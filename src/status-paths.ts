@@ -1262,6 +1262,20 @@ export interface WorkBuddyWebModel {
    * read back from there, which is why it must stay JSON-shaped.
    */
   promos?: readonly WorkBuddyPromo[]
+  /**
+   * This row exists in the region's offer, but the SELECTED account is not the
+   * class that serves it — so the picker can say so instead of offering a model
+   * that would fail with `11158` at request time.
+   *
+   * Comes from the roster union, never from the upstream document's own `tags`:
+   * that tag names the row's category, and an enterprise credential's document
+   * carries it on the same rows a personal one lacks. See `src/roster-union.ts`.
+   *
+   * Persisted inside `lastCatalog` alongside `promos`, and cleared by a later
+   * read that DOES carry the row (see `catalog-sync.ts`), so switching back to an
+   * enterprise account does not leave stale warnings behind.
+   */
+  enterpriseOnly?: boolean
 }
 
 /**
@@ -1931,6 +1945,15 @@ export type WorkBuddyWebProbeOutcome =
    * accounts that cannot change a byte of their prompt (issues #87–#90).
    */
   | 'channel-rejected'
+  /**
+   * The model exists, but not for THIS account's class (`11158` / `11102`).
+   *
+   * Its own member rather than `failed`, because the card's sentence differs in
+   * kind: the credential is healthy and the request is fine, so the account is
+   * not at fault and re-authorising cannot help — a second, enterprise-class
+   * member of the pool can.
+   */
+  | 'enterprise-only'
   | 'unavailable'
   | 'not-found'
   | 'failed'
@@ -2022,6 +2045,16 @@ export type WorkBuddyWebPoolExclusion =
    * refusal, another account can serve and this one should be benched.
    */
   | 'account-restricted'
+  /**
+   * This account's CLASS cannot serve the model the last request asked for.
+   *
+   * A short exclusion, not a verdict on the credential: mirrors
+   * `WorkBuddyPoolExclusion['enterprise-only']` for the same node-free reason as
+   * the outcome vocabulary above. The card words it as "not an enterprise
+   * account" rather than "unavailable", because nothing about the account is
+   * broken.
+   */
+  | 'enterprise-only'
   | 'not-found'
   | 'unavailable'
   | 'failed'

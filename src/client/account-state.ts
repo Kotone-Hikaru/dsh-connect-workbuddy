@@ -82,6 +82,7 @@ export function outcomeMarkText(t: Translate, outcome: WorkBuddyWebProbeOutcome)
   switch (outcome) {
     // The one outcome whose label is an explanation rather than a verdict.
     case 'channel-rejected': return t('row.probeChannelRejectedShort')
+    case 'enterprise-only': return t('row.probeEnterpriseOnlyShort')
     default: return outcomeText(t, outcome)
   }
 }
@@ -102,6 +103,11 @@ export function outcomeText(t: Translate, outcome: WorkBuddyWebProbeOutcome): st
     // ACCOUNT name, and a bare "test failed" invites the account fix that cannot
     // work. The label names the prompt as the thing the gateway refused.
     case 'channel-rejected': return t('row.probeChannelRejected')
+    // Same reasoning as `channel-rejected` one line up, with a different accused:
+    // the sentence must name the CLASS, because the account is healthy and the
+    // request is fine — "测试失败" would send the user to re-authenticate an
+    // account that works.
+    case 'enterprise-only': return t('row.probeEnterpriseOnly')
     case 'not-found': return t('row.probeNotFound')
     case 'unavailable': return t('row.probeUnavailable')
     default: return t('row.probeFailed')
@@ -455,6 +461,7 @@ const PROBE_OUTCOMES: readonly WorkBuddyWebProbeOutcome[] = [
   'policy-rejected',
   'account-restricted',
   'channel-rejected',
+  'enterprise-only',
   'unavailable',
   'not-found',
   'failed',

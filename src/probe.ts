@@ -201,6 +201,17 @@ export type WorkBuddyProbeOutcome =
    */
   | 'account-restricted'
   | 'channel-rejected'
+  /**
+   * The model exists, but not for THIS account's class (`11158` / `11102`).
+   *
+   * Split from `failed`/`unavailable` because the card has to say something
+   * actionable: the credential is healthy and the request is fine, so "check your
+   * sign-in" or "the upstream is down" would both send the user to the wrong
+   * place. It also excludes the account for a SHORT window only — see
+   * `exclusionOf` — since a healthy account must not idle for a request aimed at
+   * a model it never claimed to serve.
+   */
+  | 'enterprise-only'
   | 'unavailable'
   | 'not-found'
   | 'failed'
@@ -460,6 +471,7 @@ export function outcomeOfFailure(status: number, body: string): WorkBuddyProbeOu
     case 'session_dead': return 'credential-rejected'
     case 'account_restricted': return 'account-restricted'
     case 'channel_reject': return 'channel-rejected'
+    case 'enterprise_only': return 'enterprise-only'
     case 'not_found': return 'not-found'
     default: return status === 0 || status >= 500 ? 'unavailable' : 'failed'
   }

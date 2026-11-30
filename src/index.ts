@@ -33,6 +33,8 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { preferredAccountName, workbuddyAccountId, WorkBuddyCredentialStore, type WorkBuddyCredential } from './auth.ts'
 import { deriveCatalog, fallbackModelsFor, withoutRouters, WorkBuddyCatalog } from './catalog.ts'
 import type { WorkBuddyContextBudget, WorkBuddyModelInfo } from './catalog.ts'
+import { classGate, mergeRosters, withClassMarkers } from './roster-union.ts'
+import type { WorkBuddyAccountClass, WorkBuddyRosterSource } from './roster-union.ts'
 import {
   catalogFingerprint,
   isUnconfiguredFallbackSnapshot,
@@ -101,7 +103,7 @@ import type {
 import { recordBodyReport, type WorkBuddyUsageCounts } from './body-report.ts'
 import { cooldownOf, outcomeOfFailure, probeModel, redactUpstreamText, resolveProbeInputTokens } from './probe.ts'
 import { measureTps } from './tps.ts'
-import type { UpstreamErrorKind, WorkBuddyCatalogRead } from './upstream.ts'
+import type { UpstreamErrorKind, WorkBuddyCatalogRead, WorkBuddyUpstreamModel } from './upstream.ts'
 import {
   checkinAllAccounts,
   probeUpdatesOf,
@@ -418,6 +420,26 @@ export interface WorkBuddyRegionState {
    * install the whole roster qualifies and the number means nothing.
    */
   showNewModelsInMainUi?: boolean
+  /**
+   * Whether a directory read may also consult the region's OTHER local
+   * credentials (opt-out; absent reads as ON).
+   *
+   * WHY IT EXISTS. The upstream publishes the model directory per ACCOUNT CLASS:
+   * a personal CN credential's document lists 17 `cli` rows, an enterprise one
+   * lists 36, and the 19 extra are exactly the `gpt-*` / `claude-*` /
+   * `gemini-*` rows a personal user cannot reach. Reading only the SELECTED
+   * account's document therefore hid models the user's own pool could serve —
+   * whenever the personal account happened to be the selected one, and pressing
+   * "refresh" only re-read the same document (see `src/roster-union.ts`).
+   *
+   * The union marks the added rows `enterpriseOnly`, so nothing is offered
+   * silently: the picker and the card both say which class a row needs.
+   *
+   * WHAT TURNING IT OFF BUYS. One directory read per additional credential at
+   * startup and on an explicit refresh — never on the chat path. A user who
+   * would rather see strictly one account's document can switch it off.
+   */
+  includeOtherAccountModels?: boolean
   /**
    * Whether the model may call the image-generation tool here (opt-IN).
    *
@@ -941,6 +963,14 @@ const modelConfig = z.object({
   name: z.string().required(),
   contextWindow: z.number().step(1).min(1),
   maxTokens: z.number().step(1).min(1),
+  /**
+   * Persisted so a restart does not re-warn about rows the CURRENT selection
+   * cannot serve. Written by the same refresh that wrote the row; cleared by a
+   * later read that carries the row without the mark (see `catalog-sync.ts`), so
+   * switching to an enterprise account removes the warning rather than leaving it
+   * to be discovered as stale.
+   */
+  enterpriseOnly: z.boolean(),
 })
 
 /**
@@ -1032,6 +1062,33 @@ const regionStateConfig = z.object({
     + 'install that is the whole roster. Off by default.',
   ),
   creditPosition: z.union([z.const('composer'), z.const('stats')]).default('composer').description('Where the credit readout sits: "composer" = the composer tool row (default), "stats" = the ambient row below the composer card, next to the shell\'s own token pills. Choose "stats" if another plugin occupies the composer row.'),
+  /**
+   * Whether a directory read may also consult this region's other credentials
+   * (opt-out, default on).
+   *
+   * WHY ON BY DEFAULT. The upstream publishes the model directory per ACCOUNT
+   * CLASS: on the same gateway an enterprise CN credential's document carries
+   * 19 more `cli` rows than a personal one — the `gpt-*` / `claude-*` /
+   * `gemini-*` families. Reading only the selected account's document therefore
+   * hides models the user's own pool can serve, and it does so *silently*: the
+   * roster looks complete because it is complete for that one account. The user
+   * cannot discover the omission from the UI, which is why the fix is the
+   * default rather than an option they must find.
+   *
+   * Every added row is marked `enterpriseOnly`, so nothing is offered without
+   * saying which account class it needs — the objection this default could
+   * otherwise raise (offering a model that answers `11158`) is answered by the
+   * mark, not by hiding the row.
+   *
+   * The switch exists for a user who wants strictly one account's document, and
+   * because a union costs one directory read per extra credential on the refresh
+   * path (never on the chat path).
+   */
+  includeOtherAccountModels: z.boolean().default(true).description(
+    'Read this region\'s other local accounts when building the model directory, so models only an '
+    + 'enterprise account can call still appear (marked "enterprise only"). Costs one directory '
+    + 'request per extra account, on refresh only. On by default.',
+  ),
   lastCatalog: z.array(modelConfig).default([]),
   enabledModelIds: z.array(z.string()).default([]),
   imageModelIds: z.array(z.string()).default([]),
@@ -1531,6 +1588,43 @@ interface WorkBuddyRegionStack {
 
 /** Every region, in card tab order. */
 const REGION_KEYS: readonly WorkBuddyRegion[] = ['cn', 'global']
+
+/**
+ * The hard ceiling on how many additional credentials one roster read may
+ * consult.
+ *
+ * A directory read is cheap but not free — one HTTPS round trip per credential,
+ * and this runs at startup — so an unbounded fan-out over a large pool would be a
+ * real regression. But the ceiling exists ONLY to stop a pathological account
+ * list, and it must sit well above any plausible configuration, because
+ * TRUNCATING A PERSONAL READ IS NOT A SMALLER ANSWER — IT IS A WRONG ONE. The
+ * gate asks "does any personal account publish this row", so a personal
+ * credential we skipped makes its rows look enterprise-only. That is precisely
+ * the defect this feature is fixing, and it does not become acceptable because
+ * the pool is bigger.
+ *
+ * Sixteen is chosen to be unreachable in practice (a pool with more than sixteen
+ * accounts of one region is not a configuration anyone runs) while still bounding
+ * the worst case. The selection loop already pins the ENTERPRISE reads to one, so
+ * the cost is one read per personal account.
+ */
+const MAX_UNION_CREDENTIALS = 16
+
+/**
+ * Which side of the upstream's class gate a credential answers as.
+ *
+ * The gate is the presence of an enterprise id, and nothing else: the directory
+ * documents are provisioned per CLASS, so this is the only fact that decides
+ * whether a roster can publish enterprise-only rows or is itself unable to reach
+ * them. It is deliberately read off the credential rather than off the account
+ * CHOICE (`WorkBuddyAccountChoice.enterprise`), because `credentialFor` can hand
+ * back a credential built from the desktop login, which carries the id in its
+ * token and not in the choice row.
+ */
+const accountClassOf = (credential: WorkBuddyCredential): WorkBuddyAccountClass =>
+  credential.enterpriseId !== undefined && credential.enterpriseId !== ''
+    ? 'enterprise'
+    : 'personal'
 
 /**
  * 「真实值」档在这台机器上能不能真的工作，以及为什么不能。
@@ -2401,7 +2495,133 @@ export function apply(ctx: Context, config: Config): void {
   const effectiveAccountFor = (region: WorkBuddyRegion, value: Config): string | undefined =>
     selectAccountFor(region, value, legacyAccountRegion)
 
-  const discoverModels = async (
+  /**
+   * Rosters published by the region's OTHER credentials, for the union.
+   *
+   * WHY THIS EXISTS. The upstream publishes its model directory per account
+   * CLASS, not per region: on the same gateway, a personal CN credential's
+   * document lists 17 `cli` rows and an enterprise one lists 36. The 19 extra
+   * are the `gpt-*` / `claude-*` / `gemini-*` families a personal user cannot
+   * reach — so reading only the SELECTED account's document hid models the
+   * user's own pool could serve, and pressing "refresh" re-read that same
+   * document and changed nothing. The class is visible only in the answer, which
+   * is why the union is built from answers rather than guessed from ids or the
+   * document's own `tags` (see `src/roster-union.ts`).
+   *
+   * WHAT IT COSTS. One directory read per extra credential, and only on a
+   * directory read — startup and an explicit refresh. The chat path never
+   * touches this function, so it adds nothing to a turn.
+   *
+   * WHY THE REGION IS PINNED. CN and Global are separate gateways with separate
+   * offers; borrowing a credential across them would publish rows this region's
+   * endpoint does not serve at all.
+   *
+   * EVERY FAILURE IS SOFT. A credential that cannot be read contributes nothing
+   * and is logged; the selected account's own answer still stands. A union is an
+   * improvement to a working read, never a precondition for one.
+   */
+  const otherAccountRosters = async (
+    region: WorkBuddyRegion,
+    selected: WorkBuddyCredential,
+    signal?: AbortSignal,
+  ): Promise<readonly WorkBuddyRosterSource[]> => {
+    const state = regionStateOf(current(), region)
+    if (state.includeOtherAccountModels === false) return []
+    let accounts
+    try {
+      accounts = await stacks[region].store.accounts()
+    } catch (error) {
+      ctx.logger.warn('dsh-connect-workbuddy: could not list the %s accounts for the roster union', region, error)
+      return []
+    }
+    // A union needs a SECOND account to contribute anything, and the common case
+    // is exactly one. Returning here keeps the cost of the feature at ZERO for
+    // those installs — no credential lookups, no requests — which matters because
+    // this runs on the startup path.
+    if (accounts.length < 2) return []
+    // WHICH CREDENTIALS TO READ is decided by what each class can WITNESS, not by
+    // a head count.
+    //
+    // - ONE enterprise roster is enough to widen the offer: every enterprise
+    //   credential of a region answers the same document (measured: four personal
+    //   CN accounts all answer 17 `cli` rows, the single enterprise one 38), so a
+    //   second enterprise read would return a duplicate.
+    // - EVERY personal roster must be read, because the gate is "an enterprise
+    //   account publishes it and NO personal account does". Truncating here is not
+    //   a smaller answer, it is a WRONG one: a row published by a personal
+    //   credential we skipped would be stamped enterprise-only. That was the
+    //   defect the user reported, and it does not become acceptable at a lower
+    //   count.
+    //
+    // So the budget is applied per class rather than to the list: at most one
+    // enterprise read, all personal reads, and a hard ceiling that only exists so
+    // a pathological account list cannot fan out without bound.
+    const ordered = [...accounts].sort((left, right) =>
+      left.enterprise === right.enterprise ? 0 : left.enterprise === true ? -1 : 1)
+    const candidates: WorkBuddyCredential[] = []
+    let enterpriseReads = 0
+    for (const account of ordered) {
+      if (candidates.length >= MAX_UNION_CREDENTIALS) {
+        ctx.logger.warn(
+          'dsh-connect-workbuddy: the %s roster union stopped at %d credentials; any model only the skipped ones publish may look enterprise-only',
+          region,
+          MAX_UNION_CREDENTIALS,
+        )
+        break
+      }
+      if (account.domain !== selected.domain && regionOf(account.domain) !== region) continue
+      if (account.enterprise === true && enterpriseReads >= 1) continue
+      const credential = await stacks[region].store.credentialFor(account.id)
+      if (credential === undefined) continue
+      // Compare TOKENS, not ids: a desktop-sourced credential may carry no id of
+      // its own, and the same account can appear as both a vault row and the
+      // desktop login. Re-reading the selected account would be a wasted request
+      // at best and a duplicate roster at worst.
+      if (credential.accessToken === selected.accessToken) continue
+      if (accountClassOf(credential) === 'enterprise') enterpriseReads += 1
+      candidates.push(credential)
+    }
+    if (candidates.length === 0) return []
+    // IN PARALLEL, deliberately. Serialising these reads put up to three extra
+    // round trips in FRONT of the first roster — on the startup path, where the
+    // picker is empty until it lands — and a slow gateway then looked like a
+    // hanging start. They are independent requests to the same host and the
+    // result is an unordered union, so there is nothing to gain by ordering them.
+    //
+    // NO `enterpriseOnly` IS READ OFF THE ANSWER, and none is invented here: the
+    // class each roster came from is what decides the gate, so it is carried out
+    // of this function beside the rows instead of being inferred downstream from
+    // who happened to be missing.
+    const reads = await Promise.all(candidates.map(async (credential): Promise<WorkBuddyRosterSource | undefined> => {
+      try {
+        return {
+          accountClass: accountClassOf(credential),
+          models: (await client.fetchModels(credential, signal, [])).models,
+        }
+      } catch (error) {
+        ctx.logger.warn(
+          'dsh-connect-workbuddy: the %s roster of another account was unreadable; ignoring it for the union',
+          region,
+          error,
+        )
+        return undefined
+      }
+    }))
+    return reads.filter((source): source is WorkBuddyRosterSource => source !== undefined)
+  }
+
+  /**
+   * The SELECTED account's own answer — nothing else.
+   *
+   * Kept separate from {@link discoverModels} because it is the half that must
+   * never wait: the startup seed publishes this and only then asks for the
+   * union, so a slow second credential can delay a few extra rows but can never
+   * delay the first roster. Before this split, a machine with one account paid
+   * an extra credential enumeration on the boot path for a union that was
+   * guaranteed empty (measured: a pool test that had 15s of slack timed out in
+   * roughly 1 run in 6 with the enumeration in front, and 0 in 7 without it).
+   */
+  const readModels = async (
     region: WorkBuddyRegion,
     signal?: AbortSignal,
   ): Promise<WorkBuddyCatalogRead> => {
@@ -2422,6 +2642,55 @@ export function apply(ctx: Context, config: Config): void {
     const keep = regionStateOf(current(), region).enabledModelIds ?? []
     return client.fetchModels(credential, signal, keep)
   }
+
+  /**
+   * The class union: rows the region's OTHER credentials publish on top of what
+   * the selected account was just answered.
+   *
+   * Callers await this only where the union is the whole point (an explicit
+   * refresh) or where nothing is waiting on the picker (the boot seed publishes
+   * the selected account's roster FIRST and folds this in afterwards). Both
+   * shapes exist because the two costs are not the same: the selected account's
+   * read is what fills the picker, the extras are optional rows.
+   */
+  const unionModels = async (
+    region: WorkBuddyRegion,
+    read: WorkBuddyCatalogRead,
+    signal?: AbortSignal,
+  ): Promise<WorkBuddyCatalogRead> => {
+    const credential = await stacks[region].store.resolve()
+    const extras = await otherAccountRosters(region, credential, signal)
+    if (extras.length === 0) return read
+    const primary: WorkBuddyRosterSource = { accountClass: accountClassOf(credential), models: read.models }
+    const union = mergeRosters(read.models, extras)
+    const models = withClassMarkers(union.models, classGate(primary, extras))
+    if (union.addedIds.length > 0) {
+      // Logged at info because it is a normal, expected outcome — not a fault —
+      // and it is the only place a user can learn WHERE a row they cannot call
+      // came from.
+      ctx.logger.info(
+        'dsh-connect-workbuddy: %s roster union added %d model(s) published by another account: %s',
+        region,
+        union.addedIds.length,
+        union.addedIds.join(', '),
+      )
+    }
+    return { ...read, models }
+  }
+
+  /**
+   * The full directory answer: the selected account's read, plus the class union.
+   *
+   * This is the shape every caller that is ALLOWED to wait should use — the
+   * picker's discovery and an explicit "refresh". The boot seed deliberately
+   * does NOT call it in one step: it awaits {@link readModels}, publishes that
+   * roster, and only then folds the union in, so the picker is never held
+   * hostage by an optional read (see the note on {@link readModels}).
+   */
+  const discoverModels = async (
+    region: WorkBuddyRegion,
+    signal?: AbortSignal,
+  ): Promise<WorkBuddyCatalogRead> => unionModels(region, await readModels(region, signal), signal)
 
   /**
    * The runtime roster an upstream read answers with.
@@ -4049,6 +4318,10 @@ export function apply(ctx: Context, config: Config): void {
       case 'model-busy': return '账号撞上模型繁忙'
       case 'credential-rejected': return '账号登录已失效'
       case 'account-restricted': return '账号被上游限制使用'
+      // Worded as a CLASS statement, not a fault: the credential is healthy, so
+      // "账号不可用" would send the user to re-authenticate an account that is
+      // working. What is missing is the user class the model is gated on.
+      case 'enterprise-only': return '账号不是企业版'
       case 'not-found': return '账号已不存在'
       case 'unusable': return '账号不可用'
       default: return '账号不可用'
@@ -5162,71 +5435,131 @@ export function apply(ctx: Context, config: Config): void {
         if (!regionEnabled(current(), region)) continue
         void (async () => {
           try {
-            const credential = await stacks[region].store.resolve()
-            const read = await client.fetchModels(
-              credential,
-              undefined,
-              regionStateOf(current(), region).enabledModelIds ?? [],
-            )
+            /**
+             * Publish one answer as the region's runtime roster.
+             *
+             * Extracted because the boot publishes TWICE when a second account
+             * contributes rows: once with the selected account's own directory
+             * (which is all the picker needs) and, if the union added anything,
+             * once more with the extras folded in. Both passes are idempotent —
+             * `rosterSeen.note` only records first sightings and the catalog
+             * repair only writes on a fingerprint change — so the second pass
+             * costs a recompute, not a correctness risk.
+             */
+            const publishRoster = async (
+              models: readonly WorkBuddyModelInfo[],
+              answer: WorkBuddyCatalogRead,
+            ): Promise<void> => {
+              if (stopped) return
+              const state = regionStateOf(current(), region)
+              // The degradation rides with the roster, so the card can say the
+              // directory is partial (issue #288) instead of the user reading
+              // the shrunken list as their own selection.
+              stacks[region].catalog.set(withEffectiveOff(
+                withImageSelection(
+                  deriveCatalog(models, new Set(state.enabledModelIds ?? []), state.contextBudgets ?? {}),
+                  // #168: the startup seed is the FIFTH writer of `multimodal` and
+                  // the one that decides what the picker shows for a whole
+                  // session. Seeding it from the stored array is what froze a
+                  // newly-added verified-multimodal model at `['text']`.
+                  effectiveImageIds(state, models),
+                ),
+                new Set(savedOffModelIds(state, models)),
+              ), 'upstream', answer.degraded)
+              adapters[region].invalidate()
+              // Record when THIS machine first saw each id of the roster that just
+              // landed — the whole "· N 新模型" story. This is the ONLY writer of
+              // that history; the usage route answering the pill is read-only, so
+              // a panel poll can never change "who is new".
+              //
+              // A failure is a warning, NOT a reason to fall back to the static
+              // list (the catalog above is already set), and it is logged with its
+              // reason rather than silently answered as "no new models": those are
+              // two entirely different facts.
+              try {
+                await stacks[region].rosterSeen.note(models.map(model => model.id))
+              } catch (error: unknown) {
+                ctx.logger.warn(`dsh-connect-workbuddy: ${region} first-sighting history not updated`, error)
+              }
+              // `lastCatalog` is deliberately NOT seeded here: it belongs to the
+              // user's saved selection, written only by the card's explicit save
+              // (via settingsScope). Until then the card shows the live fallback
+              // directory and one press of "Refresh" captures the real one.
+              //
+              // BUT A STALE DIRECTORY IS REPAIRED (issues #114/#115). A directory
+              // written by an older build — or one that a cold start seeded with
+              // the static fallback table — would keep the roster frozen at that
+              // snapshot, and the card's next save would write it back. So the
+              // directory is healed against the roster that just landed. The
+              // repair writes only when the fingerprint differs, so a profile
+              // already in agreement is never touched.
+              //
+              // The shape heal goes first, so the directory this describes is the
+              // CLEANED one: the repair reads the field through `describe()` right
+              // before writing, and awaiting here is what keeps the two writers
+              // from landing out of order.
+              await regionsFieldHealed
+              // The RAW answer, not the derived roster: the repair merges the
+              // saved directory over it, so a degraded read heals the directory
+              // instead of shrinking it (issue #288).
+              await repairRegionCatalog(region, answer.models)
+            }
+
+            // STEP ONE — the selected account's own directory, published as soon
+            // as it lands. This is the half the picker would otherwise be empty
+            // without, so nothing optional is allowed in front of it.
+            //
             // A DEGRADED read is answered with the saved directory's rows
             // beside the surviving ones (issue #288): the refused document's
             // rows are still the upstream's offer, they are just not in this
             // answer. Without them a rate limit could leave the picker with
             // one row and nothing to explain it.
+            const read = await readModels(region)
             const models = await withBusyLevels(region, rosterOfReadFor(region, read))
+            await publishRoster(models, read)
             if (stopped) return
-            const state = regionStateOf(current(), region)
-            // The degradation rides with the roster, so the card can say the
-            // directory is partial (issue #288) instead of the user reading
-            // the shrunken list as their own selection.
-            stacks[region].catalog.set(withEffectiveOff(
-              withImageSelection(
-                deriveCatalog(models, new Set(state.enabledModelIds ?? []), state.contextBudgets ?? {}),
-                // #168: the startup seed is the FIFTH writer of `multimodal` and
-                // the one that decides what the picker shows for a whole
-                // session. Seeding it from the stored array is what froze a
-                // newly-added verified-multimodal model at `['text']`.
-                effectiveImageIds(state, models),
-              ),
-              new Set(savedOffModelIds(state, models)),
-            ), 'upstream', read.degraded)
-            adapters[region].invalidate()
-            // Record when THIS machine first saw each id of the roster that just
-            // landed — the whole "· N 新模型" story. This is the ONLY writer of
-            // that history; the usage route answering the pill is read-only, so
-            // a panel poll can never change "who is new".
+            // STEP TWO — the class union, folded in AFTER the roster is live.
             //
-            // A failure is a warning, NOT a reason to fall back to the static
-            // list (the catalog above is already set), and it is logged with its
-            // reason rather than silently answered as "no new models": those are
-            // two entirely different facts.
-            try {
-              await stacks[region].rosterSeen.note(models.map(model => model.id))
-            } catch (error: unknown) {
-              ctx.logger.warn(`dsh-connect-workbuddy: ${region} first-sighting history not updated`, error)
-            }
-            // `lastCatalog` is deliberately NOT seeded here: it belongs to the
-            // user's saved selection, written only by the card's explicit save
-            // (via settingsScope). Until then the card shows the live fallback
-            // directory and one press of "Refresh" captures the real one.
-            //
-            // BUT A STALE DIRECTORY IS REPAIRED (issues #114/#115). A directory
-            // written by an older build — or one that a cold start seeded with
-            // the static fallback table — would keep the roster frozen at that
-            // snapshot, and the card's next save would write it back. So the
-            // directory is healed against the roster that just landed. The
-            // repair writes only when the fingerprint differs, so a profile
-            // already in agreement is never touched.
-            //
-            // The shape heal goes first, so the directory this describes is the
-            // CLEANED one: the repair reads the field through `describe()` right
-            // before writing, and awaiting here is what keeps the two writers
-            // from landing out of order.
-            await regionsFieldHealed
-            // The RAW answer, not the derived roster: the repair merges the
-            // saved directory over it, so a degraded read heals the directory
-            // instead of shrinking it (issue #288).
-            await repairRegionCatalog(region, read.models)
+            // WHY HERE AND NOT BEFORE. The upstream publishes its directory per
+            // account CLASS, so a personal account's document is missing the
+            // `gpt-*` / `claude-*` / `gemini-*` rows an enterprise credential
+            // publishes on the same gateway (see `otherAccountRosters`). Reading
+            // only the selected account is what made a restart narrow the picker
+            // back to one class. But that extra read is a second credential and
+            // up to three requests — fine after the picker is populated, wrong
+            // before it, which is why it is sequenced here rather than inside
+            // `readModels`.
+            const credential = await stacks[region].store.resolve()
+            const extras = await otherAccountRosters(region, credential)
+            if (extras.length === 0 || stopped) return
+            // THE GATE IS COMPUTED FROM THE RAW ANSWERS, THE MARKERS ARE STAMPED
+            // ON THE ROSTER. `models` here is the saved directory merged over this
+            // read, so it carries rows from earlier sessions — using it as
+            // evidence would let a row an enterprise account published last week
+            // count as "a personal account publishes this" and quietly drop its
+            // marker. Only `read.models` is what THIS credential actually
+            // answered, so only it may vote on the gate.
+            const answers = { accountClass: accountClassOf(credential), models: read.models }
+            // Merge onto the ROSTER, not onto the raw read: the saved directory's
+            // rows (and the load levels just stamped) are part of what the picker
+            // is showing, and a row the extras duplicate keeps its stamped level.
+            // Markers are stamped across the WHOLE merged roster rather than only
+            // onto the appended rows, because the gate is a fact about the class
+            // and not about the diff: a row both classes publish must lose a
+            // marker an earlier read left on it.
+            const union = mergeRosters(models, extras)
+            const unioned = withClassMarkers(union.models, classGate(answers, extras))
+            if (union.addedIds.length === 0) return
+            // Logged at info because it is a normal, expected outcome — not a
+            // fault — and it is the only place a user can learn WHERE a row they
+            // cannot call came from.
+            ctx.logger.info(
+              'dsh-connect-workbuddy: %s roster union added %d model(s) published by another account: %s',
+              region,
+              union.addedIds.length,
+              union.addedIds.join(', '),
+            )
+            await publishRoster(unioned, { ...read, models: unioned })
           } catch (error: unknown) {
             ctx.logger.warn(
               `dsh-connect-workbuddy: dynamic ${region} model catalog unavailable; serving the static fallback list`,

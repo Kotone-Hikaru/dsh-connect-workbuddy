@@ -1879,6 +1879,12 @@ export function createWorkBuddyAdapter(options: WorkBuddyAdapterOptions): WorkBu
   const resolveModelBadge = (model: string): LlmModelBadge | undefined => {
     const info = catalog.current().find(entry => entry.id === model)
     if (info === undefined) return undefined
+    // THE CLASS WARNING WINS OVER THE PROMOTION. There is one badge slot, and the
+    // two answer different questions: a promotion says "this is cheap right now",
+    // this says "this will be refused". Offering a discount on a request that
+    // cannot be served would be the louder of two true statements and the wrong
+    // one to lead with.
+    if (info.enterpriseOnly === true) return { text: { en: 'Enterprise only', zh: '企业版专属' }, tone: 'warning' }
     const promo = selectPromoBadge(info.promos, Date.now())
     if (promo === undefined) return undefined
     // The upstream's own wording, never invented copy: `label` is the region's

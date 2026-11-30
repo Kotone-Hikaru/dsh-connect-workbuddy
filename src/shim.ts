@@ -310,6 +310,10 @@ const KIND_STATUS: Readonly<Record<UpstreamErrorKind, number>> = {
   // malformed from its point of view. See KIND_HOST_CODE for why the host must
   // not read this as a retryable transport failure.
   channel_reject: 400,
+  // A 400, same as `channel_reject`: the gateway answered 400 and nothing is
+  // malformed about the wire. The difference is in what the plugin believes and
+  // does next — this one IS failover-worthy (see `isFailoverWorthy`).
+  enterprise_only: 400,
   // A queue is a 429 in the sense the host understands: "not now, try again".
   // The host's bounded in-place retry is exactly right for `6020` (the queue is
   // moving), and for `6021`/`6022` the sentence says what to do instead.
@@ -1226,6 +1230,14 @@ function failoverReasonText(failure: WorkBuddyChatResult): string {
     // swaps; none of them could help, and saying so is the point of this line.
     case 'channel_reject':
       return '被网关的渠道校验拦截（不是账号、额度或网络问题）'
+    // The ACCOUNT-CLASS gate: the model is real and the request is fine, but
+    // this account's user type was never provisioned for it. Says nothing about
+    // parameters (they are byte-identical to the ones another account accepts)
+    // and nothing about the account being broken — it is healthy, just the wrong
+    // class — so the advice is a different account, which is what the failover
+    // this kind triggers is already doing.
+    case 'enterprise_only':
+      return '该模型仅企业版账号可用'
     case 'not_found':
       return '模型不可用'
     case 'server':
@@ -1810,6 +1822,13 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     // account-scoped. Rotating would spend one real request per account to
     // learn nothing — the same waste `channel_reject` was excluded for — and it
     // would record a failure against a credential that was never at fault.
+    //
+    // `enterprise_only` deliberately DOES fail over — the one asymmetry with
+    // `channel_reject` above. The channel gate matches the PROMPT, and the prompt
+    // travels with the request to every account alike. This gate matches the
+    // account's class, so the very same request can be answered by an enterprise
+    // member: rotating is the only move that can succeed rather than a wasted
+    // round trip.
     return kind !== 'client' && kind !== 'model_busy' && kind !== 'channel_reject'
       && kind !== 'model_queue' && kind !== 'gateway_auth'
   }

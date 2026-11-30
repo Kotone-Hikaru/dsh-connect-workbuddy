@@ -306,6 +306,26 @@ function promoChip(model: WorkBuddyWebModel): ReactElement | null {
 }
 
 /**
+ * The "enterprise only" chip for a model row, when the roster union added it.
+ *
+ * Rendered INSTEAD of {@link promoChip}, not beside it: a model row is one line
+ * wide and carries one badge (the same constraint the promotion chip works
+ * under). Between the two, the class warning is the one that changes what the
+ * user does — a discount on a request the gateway will refuse is a distraction.
+ */
+function enterpriseChip(model: WorkBuddyWebModel, t: Translate): ReactElement | null {
+  if (model.enterpriseOnly !== true) return null
+  return (
+    <span
+      className="dsm-workbuddy-model-promo"
+      title={t('row.modelEnterpriseOnlyHint')}
+    >
+      {t('row.modelEnterpriseOnly')}
+    </span>
+  )
+}
+
+/**
  * The multiplier to DRAW for a model right now (issue #120).
  *
  * A "night discount" badge used to sit next to the full price: the badge was
@@ -605,6 +625,12 @@ function probeResultView(
     // job is to keep the user from reading this as "this account is broken".
     // The label says the remedy lives in the prompt.
     case 'channel-rejected': return { text: t('row.probeChannelRejected'), tone: 'warn' }
+    // `warn` for the same reason as the line above, with a different accused:
+    // the account and the request are both fine, so "bad" would read as "this
+    // credential is broken" and send the user to re-authenticate a healthy
+    // account. The remedy is a different account CLASS, or letting the pool hand
+    // the request to the enterprise member.
+    case 'enterprise-only': return { text: t('row.probeEnterpriseOnly'), tone: 'warn' }
     case 'not-found': return { text: t('row.probeNotFound'), tone: 'bad' }
     case 'unavailable': return { text: t('row.probeUnavailable'), tone: 'bad' }
     default:
@@ -4238,8 +4264,12 @@ function WorkBuddyCardBody({ t, settingsScope, view, surface, backToConversation
                                       holds for this model right now. It sits NEXT
                                       to the name rather than inside it: the name
                                       truncates with an ellipsis, and a badge
-                                      inside it would be cut off with the text. */}
-                                  {promoChip(model)}
+                                      inside it would be cut off with the text.
+                                      A row the CURRENT account cannot serve shows
+                                      the class warning in this same slot instead —
+                                      one badge per row, and "will be refused"
+                                      outranks "cheap right now". */}
+                                  {enterpriseChip(model, t) ?? promoChip(model)}
                                   {/* The upstream's LIVE load level, drawn as an
                                       icon. It sits NEXT to the name for the same
                                       reason the promo badge does: the name

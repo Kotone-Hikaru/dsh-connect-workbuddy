@@ -190,6 +190,8 @@ export const en = {
   'row.modelImageText': 'Image input: the vendor documents this model as text-only, so a refresh leaves it unchecked. Tick it yourself only if you know it reads images.',
   'row.modelImageUnverified': 'Image input unverified: no vendor source confirms this model reads images, so a refresh leaves it unchecked rather than guessing. Tick it yourself if you have verified it works.',
   'row.modelOff': 'Can disable',
+  'row.modelEnterpriseOnly': 'Enterprise only',
+  'row.modelEnterpriseOnlyHint': 'This row is published by another account signed in on this machine, not by the selected one. Only an enterprise (WorkBuddy) account can call it — a request from the current account is refused by the gateway with 11158. It is listed because your pool can serve it: if an enterprise account is checked into the pool, a request for this model is handed to it automatically.',
   'row.modelOffHint': 'Offer the “off” level for this model',
   'row.modelOffRefused': 'refuses off',
   'row.modelOffRefusedHint': 'Measured to reject the “off” level with HTTP 400 (code 11133) on both gateways. With this ticked, every request that carries no reasoning tier — compaction summaries above all — would fail, so it cannot be enabled here.',
@@ -238,6 +240,8 @@ export const en = {
   // Short form for the composer panel's one-line mark (issue #108); see the
   // Chinese entry for why the long label cannot live there.
   'row.probeChannelRejectedShort': '✗ Gateway refused the prompt',
+  'row.probeEnterpriseOnly': '✗ This model needs an enterprise account — the account itself is fine, the gateway checks the user class',
+  'row.probeEnterpriseOnlyShort': '✗ Needs an enterprise account',
   'row.probeNotFound': '✗ The upstream does not know this model',
   'row.probeUnavailable': '✗ The upstream could not be reached — no usable answer came back',
   'row.probeFailed': '✗ Test failed',
@@ -988,6 +992,8 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   'row.modelImageText': '图片输入：厂商文档标明该模型仅支持文本，因此刷新时不会自动勾选。只有你确认它能读图，才建议手动勾上。',
   'row.modelImageUnverified': '图片输入未核实：没有厂商资料确认该模型能读图，刷新时按「不猜」处理，不会自动勾选。如果你验证过确实可用，可以手动勾上。',
   'row.modelOff': '可关闭思考',
+  'row.modelEnterpriseOnly': '企业版专属',
+  'row.modelEnterpriseOnlyHint': '这一行由本机另一个已登录账号的目录发布，当前选中的账号没有它。只有企业版（WorkBuddy）账号能调用——用当前账号直接请求，网关会以 11158 拒绝。它之所以列出来，是因为你的账号池能服务它：只要池里勾了企业版账号，针对这个模型的请求会自动交给它。',
   'row.modelOffHint': '为这个模型提供「关闭思考」档位',
   'row.modelOffRefused': '拒绝 off',
   'row.modelOffRefusedHint': '实测在两个网关上都拒绝「关闭思考」档位（HTTP 400 / code 11133）。勾选后，所有未指定推理档位的请求（尤其是压缩摘要）都会失败，因此这里不能启用。',
@@ -1047,6 +1053,8 @@ export const zh: Record<WorkBuddySettingsKey, string> = {
   // VERDICT; the full sentence stays one hover away in the row's `title` (which
   // carries `availabilityLine`, not this) and on the pool card, which has room.
   'row.probeChannelRejectedShort': '✗ 网关拦的是提示词',
+  'row.probeEnterpriseOnly': '✗ 这个模型要企业版账号——账号本身是好的，网关校验的是账号类别',
+  'row.probeEnterpriseOnlyShort': '✗ 要企业版账号',
   'row.probeNotFound': '✗ 上游不认识这个模型',
   'row.probeUnavailable': '✗ 连不上上游——上游没有给出可用答复',
   'row.probeFailed': '✗ 测试失败',

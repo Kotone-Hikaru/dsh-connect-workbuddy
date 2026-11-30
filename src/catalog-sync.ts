@@ -139,18 +139,36 @@ export function overlayLiveCapabilities(
   // and it never reaches the saved directory anyway (`src/busy.ts`).
   const livePromos = (live as { promos?: readonly unknown[] }).promos
   const savedPromos = (saved as { promos?: readonly unknown[] }).promos
+  // `enterpriseOnly` follows the `promos` rule rather than the loop above, and
+  // for the same structural reason: it must be able to CLEAR a saved value. It
+  // is a statement about the SELECTED account's class, so it stops being true
+  // the moment the user selects a different account — and the live roster is
+  // where that truth arrives. With the plain loop a saved `true` would stick
+  // forever, warning about a model the current enterprise selection serves
+  // perfectly well.
+  const liveEnterpriseOnly = (live as { enterpriseOnly?: boolean }).enterpriseOnly === true
+  const savedEnterpriseOnly = (saved as { enterpriseOnly?: boolean }).enterpriseOnly === true
+  const enterpriseOnlyDiffers = liveEnterpriseOnly !== savedEnterpriseOnly
   // Any asymmetry is worth acting on, in BOTH directions: live-with-promos
   // must win, and live-without must clear a saved copy.
   const promosDiffer = livePromos !== savedPromos
     && (livePromos !== undefined || savedPromos !== undefined)
-  if (Object.keys(overlay).length === 0 && !promosDiffer) return saved
+  if (Object.keys(overlay).length === 0 && !promosDiffer && !enterpriseOnlyDiffers) return saved
+  if (liveEnterpriseOnly) overlay['enterpriseOnly'] = true
+  let result: WorkBuddyModelInfo
   if (livePromos !== undefined) {
     overlay['promos'] = livePromos
-    return { ...saved, ...overlay } as WorkBuddyModelInfo
+    result = { ...saved, ...overlay } as WorkBuddyModelInfo
+  } else {
+    // The live entry has none: drop the saved copy BY KEY.
+    const { promos: _stalePromos, ...rest } = saved as WorkBuddyModelInfo & { promos?: readonly unknown[] }
+    result = { ...rest, ...overlay } as WorkBuddyModelInfo
   }
-  // The live entry has none: drop the saved copy BY KEY.
-  const { promos: _stalePromos, ...rest } = saved as WorkBuddyModelInfo & { promos?: readonly unknown[] }
-  return { ...rest, ...overlay } as WorkBuddyModelInfo
+  if (!liveEnterpriseOnly) {
+    const { enterpriseOnly: _staleEnterpriseOnly, ...rest } = result as WorkBuddyModelInfo & { enterpriseOnly?: boolean }
+    return rest as WorkBuddyModelInfo
+  }
+  return result
 }
 
 /**
@@ -212,6 +230,12 @@ export function catalogFingerprint(models: readonly WorkBuddyModelInfo[]): strin
     ...model.reasoning === undefined ? {} : { reasoning: model.reasoning },
     ...model.creditMultiplier === undefined ? {} : { creditMultiplier: model.creditMultiplier },
     ...model.supportsImages === undefined ? {} : { supportsImages: model.supportsImages },
+    ...model.enterpriseOnly === true ? { enterpriseOnly: true } : {},
+    // The enterprise marker is part of the fingerprint because it is the ONE
+    // field that can change while the id set stays put: switching the selected
+    // account from a personal to an enterprise one turns the same 45 rows from
+    // "warned" to "served". Without it here, that switch would look like "no
+    // change" and the repaired write would keep the stale warnings on disk.
   })))
 }
 
